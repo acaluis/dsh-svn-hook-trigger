@@ -1,0 +1,27 @@
+{
+  "name": "dsh-svn-hook-trigger",
+  "version": "0.2.0",
+  "description": "Receive SVN post-commit payload and trigger dsh-workflow-orchestrator with prompt injection.",
+  "type": "module",
+  "main": "index.js",
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+ "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "svn",
+    "post-commit",
+    "workflow",
+    "webhook"
+  ],
+  "license": "MIT"
+}
