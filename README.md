@@ -1,30 +1,47 @@
 # dsh-svn-hook-trigger
 
-接收 SVN post-commit HTTP 请求，把 repo_url、revision、author、变更列表注入
-`dsh-workflow-orchestrator` 节点提示词，并触发指定工作流。
+Receive SVN `post-commit` HTTP requests, inject `repo_url`, `revision`, `author`
+and changed file lists into `dsh-workflow-orchestrator` task prompts, then
+trigger the specified workflow.
 
-## 端点
+The two plugins must be loaded in the same DSH host process. This plugin injects
+the `workflowOrchestrator` Cordis service and calls it in process, so it does not
+need a DSH browser cookie, an internal base URL, or a DSH API token.
+
+## Endpoints
 
 - `GET  /svn-hook/health`
 - `POST /svn-hook/trigger`
 
-## 认证
+## Authentication
 
-请求必须携带：
+`/svn-hook/health` is an anonymous liveness probe and returns only the plugin
+name and version.
 
-- `x-svn-hook-token: <SVN_HOOK_TOKEN>`，或
+`/svn-hook/trigger` requires one of:
+
+- `x-svn-hook-token: <SVN_HOOK_TOKEN>`
 - `Authorization: Bearer <SVN_HOOK_TOKEN>`
 
-## 环境变量
+`SVN_HOOK_TOKEN` must be non-empty. When it is unset, the plugin logs a warning
+at startup and `/svn-hook/trigger` rejects every request with `503`; the route
+never falls back to anonymous writes.
 
-| 变量 | 说明 |
+The route itself is registered with `auth: 'anonymous'` at the DSH WebServer
+layer because an SVN server cannot hold a DSH browser session. The dedicated
+`SVN_HOOK_TOKEN` check above is the authentication boundary for this endpoint.
+
+## Environment variables
+
+| Variable | Description |
 | --- | --- |
-| `SVN_HOOK_TOKEN` | 校验 SVN 钩子请求的 token |
-| `DSH_API_TOKEN` | 调用内部 `/workflow-orchestrator/api/*` 用的 Bearer |
-| `DSH_WORKFLOW_ID` | 默认工作流 ID，请求体未传时使用 |
-| `DSH_BASE_URL` | 插件内部访问 DSH 的地址，例如 `http://192.168.52.129:3080` |
+| `SVN_HOOK_TOKEN` | Token expected from SVN hook requests |
+| `DSH_WORKFLOW_ID` | Default workflow ID when request body omits `workflowId` |
 
-## 请求体
+These are referenced in `cordis.patch.yml` via `!!js process.env.*` and passed
+into `apply(ctx, config)`.
+
+## Request body
 
 ```json
 {

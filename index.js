@@ -1,5 +1,5 @@
 export const name = 'svn-hook-trigger'
-export const inject = ['webServer']
+export const inject = ['webServer', 'workflowOrchestrator']
 
 const MAX_BODY_BYTES = 1024 * 1024
 
@@ -30,7 +30,7 @@ function sendJson(res, status, obj) {
 }
 
 function checkAuth(req, expected) {
-  if (!expected) return true
+  if (!expected) return false
   const headerToken = req.headers['x-svn-hook-token']
   const auth = req.headers['authorization'] || ''
   const bearer = auth.startsWith('Bearer ') ? auth.slice(7).trim() : ''
@@ -91,55 +91,19 @@ function buildContextBlock(data) {
   )
 }
 
-function resolveBaseUrl(ctx) {
-  const envBase = (process.env.DSH_BASE_URL || '').trim()
-  if (envBase) return envBase.replace(/\/+$/, '')
-  const port = ctx.webServer?.port || Number(process.env.DSH_PORT) || 3080
-  return `http://127.0.0.1:${port}`
-}
-
 function resolveConfig(config = {}) {
   return {
     svnHookToken: config.svnHookToken || process.env.SVN_HOOK_TOKEN || '',
-    dshApiToken: config.dshApiToken || process.env.DSH_API_TOKEN || '',
     defaultWorkflowId: config.workflowId || process.env.DSH_WORKFLOW_ID || '',
   }
 }
 
-function makeAuthHeaders(dshApiToken) {
-  return dshApiToken ? { Authorization: `Bearer ${dshApiToken}` } : {}
-}
-
-async function triggerWorkflow(ctx, data, cfg) {
-  const baseUrl = resolveBaseUrl(ctx)
-  const authHeaders = makeAuthHeaders(cfg.dshApiToken)
+async function triggerWorkflow(ctx, data) {
   console.log(
-    `[svn-hook-trigger] baseUrl=${baseUrl} workflow=${data.workflowId} rev=${data.revision}`,
+    `[svn-hook-trigger] workflow=${data.workflowId} rev=${data.revision}`,
   )
 
-  let stateRes
-  try {
-    stateRes = await fetch(`${baseUrl}/workflow-orchestrator/api/state`, {
-      headers: authHeaders,
-    })
-  } catch (err) {
-    console.error('[svn-hook-trigger] state fetch failed:', err?.stack || err)
-    console.error(
-      '[svn-hook-trigger] state fetch cause:',
-      err?.cause?.stack || err?.cause || 'none',
-    )
-    throw err
-  }
-
-  if (!stateRes.ok) {
-    const text = await stateRes.text()
-    throw new Error(`state fetch failed: ${stateRes.status} ${text.slice(0, 300)}`)
-  }
-
-  const stateJson = await stateRes.json()
-  const root = stateJson.value || stateJson
-  const workflows = root.workflows || []
-  const wf = workflows.find(w => w.id === data.workflowId)
+  const wf = await ctx.workflowOrchestrator.getWorkflow(data.workflowId)
   if (!wf) {
     throw new Error(`workflow not found: ${data.workflowId}`)
   }
@@ -170,56 +134,36 @@ async function triggerWorkflow(ctx, data, cfg) {
     `[svn-hook-trigger] prompt injection: workflow=${data.workflowId} rev=${data.revision} matched_nodes=${matched}`,
   )
 
-  let runRes
-  try {
-    runRes = await fetch(`${baseUrl}/workflow-orchestrator/api/run`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...authHeaders,
-      },
-      body: JSON.stringify({
-        workflowId: data.workflowId,
-        workflow: wf,
-      }),
-    })
-  } catch (err) {
-    console.error('[svn-hook-trigger] run fetch failed:', err?.stack || err)
-    console.error(
-      '[svn-hook-trigger] run fetch cause:',
-      err?.cause?.stack || err?.cause || 'none',
-    )
-    throw err
-  }
-
-  if (!runRes.ok) {
-    const text = await runRes.text()
-    throw new Error(`run failed: ${runRes.status} ${text.slice(0, 500)}`)
-  }
+  const { run } = await ctx.workflowOrchestrator.run({
+    workflowId: data.workflowId,
+    workflow: wf,
+  })
 
   console.log(
-    `[svn-hook-trigger] triggered workflow=${data.workflowId} rev=${data.revision}`,
+    `[svn-hook-trigger] triggered workflow=${data.workflowId} rev=${data.revision} run=${run.id}`,
   )
 }
 
 export function apply(ctx, config = {}) {
+  if (!resolveConfig(config).svnHookToken) {
+    ctx.logger?.warn?.(
+      'svn-hook-trigger: SVN_HOOK_TOKEN is not set; /svn-hook/trigger will reject every request',
+    )
+  }
+
   const register = () => {
     const disposers = []
 
     disposers.push(
       ctx.webServer.register({
-        method: 'GET',
+        kind: 'exact',
         path: '/svn-hook/health',
+        auth: 'anonymous',
         handler: (req, res) => {
-          const cfg = resolveConfig(config)
           sendJson(res, 200, {
             ok: true,
             name: 'dsh-svn-hook-trigger',
-            version: '0.2.0',
-            baseUrl: resolveBaseUrl(ctx),
-            workflowId: cfg.defaultWorkflowId || null,
-            hasSvnHookToken: !!cfg.svnHookToken,
-            hasDshApiToken: !!cfg.dshApiToken,
+            version: '0.3.0',
           })
         },
       }),
@@ -227,11 +171,19 @@ export function apply(ctx, config = {}) {
 
     disposers.push(
       ctx.webServer.register({
-        method: 'POST',
+        kind: 'exact',
         path: '/svn-hook/trigger',
+        // DSH's browser authentication cannot be used by an SVN server, so
+        // this route validates its own SVN_HOOK_TOKEN instead.
+        auth: 'anonymous',
         handler: async (req, res) => {
           try {
             const cfg = resolveConfig(config)
+
+            if (!cfg.svnHookToken) {
+              sendJson(res, 503, { ok: false, error: 'SVN_HOOK_TOKEN is not configured' })
+              return
+            }
 
             if (!checkAuth(req, cfg.svnHookToken)) {
               sendJson(res, 401, { ok: false, error: 'unauthorized' })
@@ -277,25 +229,19 @@ export function apply(ctx, config = {}) {
             })
 
             setImmediate(() => {
-              triggerWorkflow(
-                ctx,
-                {
-                  workflowId,
-                  repoUrl,
-                  revision,
-                  author,
-                  added,
-                  updated,
-                  deleted,
-                  changedSummary,
-                },
-                cfg,
-              ).catch(err => {
+              triggerWorkflow(ctx, {
+                workflowId,
+                repoUrl,
+                revision,
+                author,
+                added,
+                updated,
+                deleted,
+                changedSummary,
+              }).catch(err => {
                 console.error(
                   '[svn-hook-trigger] background error:',
                   err?.stack || err,
-                  'cause:',
-                  err?.cause?.stack || err?.cause || 'none',
                 )
               })
             })

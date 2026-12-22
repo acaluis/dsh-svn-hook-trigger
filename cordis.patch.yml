@@ -3,5 +3,4 @@
       name: dsh-svn-hook-trigger
       config:
         svnHookToken: !!js process.env.SVN_HOOK_TOKEN
-        dshApiToken: !!js process.env.DSH_API_TOKEN
         workflowId: !!js process.env.DSH_WORKFLOW_ID
